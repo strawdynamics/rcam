@@ -1,88 +1,79 @@
 #!/bin/bash
-# Prepend one release's <item> to a Sparkle appcast.
+# Put one release's <item> at the top of a Sparkle appcast.
 #
-# Usage: scripts/appcast-merge.sh <existing appcast.xml | ""> <appcast-item.xml> > appcast.xml
+# Usage: scripts/appcast-merge.sh <existing appcast.xml> <appcast-item.xml> > appcast.xml
 #
-# <existing> is the live feed (the release workflow fetches it from
-# rcam.strawdynamics.com). Pass "" or an empty or missing file to start a new
-# feed, e.g. for the very first release. <appcast-item.xml> is the item
-# scripts/release.sh writes to build/release/.
+# <existing> is the live feed, from scripts/appcast-fetch.sh. <appcast-item.xml>
+# is the item scripts/release.sh writes to build/release/.
+#
+# An existing item with the same download URL is replaced, so a re-run lists the
+# release once, and a release that was deleted and rebuilt doesn't keep an item
+# signed for the old DMG.
 #
 # Newest first is only convention -- Sparkle picks the highest sparkle:version
 # whatever the order -- but it keeps the feed readable. Old items stay, so a
 # copy several versions behind still finds the latest.
 #
 # Line-based on purpose: the feed is only ever written by this script and the
-# seed in site/, so every <item> and </channel> starts its own line. The output
-# is checked with xmllint before it's printed, so a feed this can't parse fails
-# here rather than on users' Macs.
+# seed in site/, so every <item>, </item> and </channel> has its own line. The
+# result is parsed before it's printed, to check that no other release was lost.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
-  echo "usage: $(basename "$0") <existing appcast.xml | \"\"> <appcast-item.xml> > appcast.xml" >&2
+  echo "usage: $(basename "$0") <existing appcast.xml> <appcast-item.xml> > appcast.xml" >&2
   exit 2
 fi
 EXISTING="$1"
 ITEM="$2"
 
-if [[ ! -s "$ITEM" ]]; then
-  echo "error: item file '$ITEM' is missing or empty (scripts/release.sh writes it)" >&2
+for file in "$EXISTING" "$ITEM"; do
+  if [[ ! -s "$file" ]]; then
+    echo "error: '$file' is missing or empty" >&2
+    exit 1
+  fi
+done
+
+url="$(sed -n 's:.*<enclosure url="\([^"]*\)".*:\1:p' "$ITEM")"
+if [[ -z "$url" ]]; then
+  echo "error: '$ITEM' has no <enclosure url>" >&2
   exit 1
 fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-if [[ -n "$EXISTING" && -s "$EXISTING" ]]; then
-  cp "$EXISTING" "$work/base.xml"
-else
-  cat > "$work/base.xml" <<'XML'
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-  <channel>
-    <title>RCam</title>
-    <link>https://rcam.strawdynamics.com/appcast.xml</link>
-    <description>Updates for RCam.</description>
-    <language>en</language>
-  </channel>
-</rss>
-XML
-fi
-
-if ! grep -q 'xmlns:sparkle=' "$work/base.xml"; then
-  echo "error: '$EXISTING' doesn't declare xmlns:sparkle; is it a Sparkle appcast?" >&2
-  exit 1
-fi
-
-# Re-running a release must not list the same build twice: Sparkle would offer
-# whichever entry it read last, and both point at the same tag.
-version="$(sed -n 's:.*<sparkle\:version>\([^<]*\)</sparkle\:version>.*:\1:p' "$ITEM" | head -n 1)"
-if [[ -z "$version" ]]; then
-  echo "error: '$ITEM' has no <sparkle:version>" >&2
-  exit 1
-fi
-if grep -qF "<sparkle:version>$version</sparkle:version>" "$work/base.xml"; then
-  echo "error: '$EXISTING' already has an item for sparkle:version $version" >&2
-  exit 1
-fi
-
-# Insert before the first existing item, or before </channel> in a feed with
-# none yet.
-awk -v item="$ITEM" '
-  !done && /^[[:space:]]*(<item[[:space:]>]|<\/channel>)/ {
+awk -v item="$ITEM" -v url="<enclosure url=\"$url\"" '
+  !done && /^[[:space:]]*(<item>|<\/channel>)/ {
     while ((getline line < item) > 0) print line
     done = 1
   }
+  /^[[:space:]]*<item>/ { held = ""; holding = 1 }
+  holding {
+    held = held $0 "\n"
+    if (/^[[:space:]]*<\/item>/) {
+      if (!index(held, url)) printf "%s", held
+      holding = 0
+    }
+    next
+  }
   { print }
-  END { if (!done) exit 3 }
-' "$work/base.xml" > "$work/merged.xml" || {
-  echo "error: found neither an <item> nor </channel> line in '$EXISTING' to insert before" >&2
-  exit 1
-}
+' "$EXISTING" > "$work/merged.xml"
 
-if ! xmllint --noout "$work/merged.xml"; then
-  echo "error: the merged appcast is not well-formed XML (see xmllint above)" >&2
-  exit 1
-fi
+python3 - "$EXISTING" "$work/merged.xml" "$url" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+def urls(path):
+    try:
+        items = ET.parse(path).getroot().findall("./channel/item")
+    except ET.ParseError as error:
+        sys.exit(f"error: {path} is not well-formed XML: {error}")
+    return [item.find("enclosure").get("url") for item in items]
+
+existing, merged, new = sys.argv[1:]
+want = [new] + [url for url in urls(existing) if url != new]
+if urls(merged) != want:
+    sys.exit(f"error: the merged appcast lists {urls(merged)}, expected {want}")
+PY
 
 cat "$work/merged.xml"
