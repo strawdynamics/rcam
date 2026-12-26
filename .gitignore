@@ -14,3 +14,4 @@ build-tsan/
 Configs/Version.xcconfig
 Configs/extension-version.txt
 Configs/Local.xcconfig
+node_modules/
