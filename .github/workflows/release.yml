@@ -19,9 +19,11 @@ on:
 
 permissions: {}
 
+# Shared with site.yml, which also deploys Pages.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 env:
   # Same toolchain pins and runner image as ci.yml; see the comments there.
