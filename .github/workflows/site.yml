@@ -1,0 +1,55 @@
+# Deploy the landing page in site/ without cutting a release. Run it by hand
+# from main: gh workflow run site.yml
+#
+# A release deploys site/ too, so this is only for page changes that shouldn't
+# wait for one. The update feed is copied from the live site, and the run stops
+# before deploying if that copy fails any check; see scripts/site-pages.sh.
+name: Deploy site
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# release.yml's group, so the feed can't change between copying it here and
+# deploying it. By default a new waiting run cancels an older one; queue: max
+# keeps both, so this can't knock out a waiting release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # This environment only accepts main.
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+      id-token: write  # Pages' OIDC check
+      pages: write     # deploy-pages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assemble the site with the live appcast
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          export LATEST_TAG
+          scripts/site-pages.sh "$RUNNER_TEMP/pages"
+
+      - name: Upload the Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/pages
+
+      - name: Deploy the Pages site
+        id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
