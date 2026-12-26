@@ -2,15 +2,18 @@
 # the GitHub release, then put the new item into the appcast on the Pages site.
 #
 # The job runs in the `release` environment, which holds every signing secret
-# and only accepts v* tags; the owner approves each run there before any step
-# (and so any secret) runs. Tag creation is limited to admins by a ruleset, so
-# the trigger itself is privileged. Never add a pull_request(_target) trigger.
+# and only accepts v* tags; the owner approves each run (and each re-run) there
+# before any step, and so any secret, runs. Tag creation is limited to admins by
+# a ruleset, so the trigger itself is privileged. Never add a
+# pull_request(_target) trigger.
 #
 # Order matters for users already running RCam: the release (and so the DMG
 # URL the appcast item points at) exists before the appcast that advertises it
-# is deployed. Re-running a run whose release step succeeded fails at that step
-# by design: a rebuild gets a new epoch stamp and DMG, which would not match
-# the assets already uploaded. Delete the release first if a redo is intended.
+# is deployed.
+#
+# If a run fails after creating the release, re-run it. It sees the release and
+# deploys the DMG and appcast item published there instead of building again: a
+# rebuild gets a new epoch stamp and DMG, which would not match them.
 name: Release
 
 on:
@@ -38,7 +41,6 @@ env:
   # until 2031-09-17.
   DEVELOPER_ID_CA_URL: https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
   DEVELOPER_ID_CA_SHA256: f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
-  APPCAST_URL: https://rcam.strawdynamics.com/appcast.xml
 
 jobs:
   release:
@@ -56,25 +58,42 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Cheap checks before an hour of building. release.sh repeats the tag
-      # check against project.yml; this one only has to catch a re-run.
-      - name: Check the tag
+      # Before building, find out whether this resumes a published release, and
+      # stop if the live feed isn't fit to add an item to. release.sh checks
+      # the tag against project.yml.
+      - name: Check the release and the live appcast
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release $GITHUB_REF_NAME already exists. Delete it before re-running: a rebuild would not match its assets."
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          state="$(scripts/release-state.sh "$RUNNER_TEMP/releases.json" "$GITHUB_REF_NAME")"
+          echo "$state"
+          { echo "VERSION=${GITHUB_REF_NAME#v}"; echo "$state"; } >> "$GITHUB_ENV"
+          REQUIRED_TAG="$(sed -n 's/^PREVIOUS_TAG=//p' <<<"$state")" \
+            scripts/appcast-fetch.sh "$RUNNER_TEMP/live-appcast.xml"
+
+      # The attestation ties the DMG to this commit, so a tag moved to another
+      # commit can't resume the release of the old one.
+      - name: Fetch the published release
+        if: env.REUSE_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -D build/release \
+            -p "RCam-$VERSION.dmg" -p appcast-item.xml
+          gh attestation verify "build/release/RCam-$VERSION.dmg" -R "$GITHUB_REPOSITORY" \
+            --source-digest "$GITHUB_SHA"
 
       - name: Select Xcode
+        if: env.REUSE_RELEASE != 'true'
         run: |
           sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
 
       - name: Install XcodeGen
+        if: env.REUSE_RELEASE != 'true'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
             "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
@@ -91,9 +110,11 @@ jobs:
       # after a notarization hiccup). The Xcode path is in the key because the
       # compiler is part of what gets cached.
       - name: Remove the committed FFmpeg build
+        if: env.REUSE_RELEASE != 'true'
         run: rm -rf vendor/ffmpeg/lib vendor/ffmpeg/include
 
       - name: Restore the FFmpeg build
+        if: env.REUSE_RELEASE != 'true'
         id: ffmpeg-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -103,7 +124,7 @@ jobs:
           key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_APP }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Build FFmpeg
-        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        if: env.REUSE_RELEASE != 'true' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: scripts/build-ffmpeg.sh
 
       # A throwaway keychain holding only the Developer ID identity, on the
@@ -111,6 +132,7 @@ jobs:
       # per run and never leaves this step: the keychain stays unlocked for the
       # job, and deleting it later needs no password.
       - name: Install the signing identity and profiles
+        if: env.REUSE_RELEASE != 'true'
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
@@ -172,6 +194,7 @@ jobs:
       # Only the path goes into the job environment; the key ID and issuer are
       # passed straight to the release step that needs them.
       - name: Write the App Store Connect API key
+        if: env.REUSE_RELEASE != 'true'
         env:
           ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
         run: |
@@ -185,6 +208,7 @@ jobs:
           echo "ASC_API_KEY_PATH=$key" >> "$GITHUB_ENV"
 
       - name: Build, notarize and sign the release
+        if: env.REUSE_RELEASE != 'true'
         env:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
@@ -201,13 +225,21 @@ jobs:
           done
           RELEASE_TAG="$GITHUB_REF_NAME" scripts/release.sh
 
+      # A wrong key would otherwise surface only once the release is public.
+      - name: Check the appcast item against the DMG
+        if: env.REUSE_RELEASE != 'true'
+        run: scripts/appcast-check.sh build/release/appcast-item.xml "build/release/RCam-$VERSION.dmg" "$VERSION"
+
       # Repo must be public (or on Enterprise Cloud) for attestations.
       - name: Attest the DMG
+        if: env.REUSE_RELEASE != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: build/release/RCam-${{ env.VERSION }}.dmg
 
+      # appcast-item.xml is there for a re-run to pick up.
       - name: Create the GitHub release
+        if: env.REUSE_RELEASE != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -215,37 +247,44 @@ jobs:
             --title "RCam $VERSION" --notes-file build/release/notes.md \
             "build/release/RCam-$VERSION.dmg" \
             "build/release/RCam-$VERSION-dSYMs.zip" \
-            build/release/SHA256SUMS
+            build/release/SHA256SUMS \
+            build/release/appcast-item.xml
+
+      # What Sparkle will download, not the local copy.
+      - name: Check the appcast item against the published DMG
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/published.dmg" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/RCam-$VERSION.dmg"
+          scripts/appcast-check.sh build/release/appcast-item.xml "$RUNNER_TEMP/published.dmg" "$VERSION"
 
       # The live feed is the source of truth for past items, not site/: site/'s
-      # copy is only the empty seed. A 404 means nothing has been deployed yet,
-      # so start from the seed. Anything else fails the job rather than
-      # publishing a feed that has silently lost every earlier release. The
-      # query string sidesteps Pages' CDN cache.
+      # copy is only an empty seed. Fetched again so a feed that broke during
+      # the build stops the run here.
       - name: Merge the appcast
         run: |
           set -euo pipefail
-          live="$RUNNER_TEMP/live-appcast.xml"
-          status="$(curl -sS -L -o "$live" -w '%{http_code}' "$APPCAST_URL?run=$GITHUB_RUN_ID")"
-          case "$status" in
-            200) base="$live" ;;
-            404) echo "No live appcast yet; starting from site/appcast.xml"; base=site/appcast.xml ;;
-            *) echo "::error::Fetching $APPCAST_URL returned HTTP $status"; exit 1 ;;
-          esac
+          REQUIRED_TAG="$PREVIOUS_TAG" scripts/appcast-fetch.sh "$RUNNER_TEMP/live-appcast.xml"
           rm -rf "$RUNNER_TEMP/pages"
           cp -R site "$RUNNER_TEMP/pages"
-          scripts/appcast-merge.sh "$base" build/release/appcast-item.xml > "$RUNNER_TEMP/pages/appcast.xml"
+          scripts/appcast-merge.sh "$RUNNER_TEMP/live-appcast.xml" build/release/appcast-item.xml \
+            > "$RUNNER_TEMP/pages/appcast.xml"
           grep -c '<item>' "$RUNNER_TEMP/pages/appcast.xml" | xargs echo "Appcast items:"
 
+      # Named per attempt: a re-run still sees the earlier attempt's artifact,
+      # and deploy-pages refuses to choose between two of the same name.
       - name: Upload the Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pages
 
       # deploy-pages targets this job's environment, `release`, rather than
       # `github-pages`; its protection rules then apply instead.
       - name: Deploy the Pages site
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       - name: Clean up signing material
         if: always()
@@ -265,3 +304,11 @@ jobs:
           done
           rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/asc-api-key.p8" \
             "$RUNNER_TEMP/app.provisionprofile" "$RUNNER_TEMP/extension.provisionprofile"
+
+      # Last, so the signing material is gone before the wait.
+      - name: Check the new appcast is live
+        run: |
+          if ! scripts/appcast-wait.sh "$RUNNER_TEMP/pages/appcast.xml"; then
+            echo "::error::RCam $VERSION is on GitHub, but the live appcast doesn't offer it. Re-run this job: it redeploys the same release."
+            exit 1
+          fi
